@@ -46,6 +46,7 @@ async function run() {
         const usersCollection = db.collection("users");
         const ridersCollection = db.collection("riders");
         const riderPaymentCollection = db.collection("riderPayments");
+        const trackingCollection = db.collection("tracking");
 
 
         //custom middlewares
@@ -188,9 +189,26 @@ async function run() {
             try {
                 const parcel = req.body;
 
+                // 1️⃣ Insert the parcel
                 const result = await parcelsCollection.insertOne(parcel);
+
+                // 2️⃣ Create a tracking record automatically
+                await trackingCollection.insertOne({
+                    trackingNumber: parcel.tracking,
+                    status: "Processing",
+                    steps: [
+                        {
+                            step: "Parcel Created",
+                            timestamp: new Date(),
+                            location: parcel.sender_district,
+                            description: "Parcel registered in the system.",
+                        },
+                    ],
+                });
+
+                // 3️⃣ Respond to client
                 res.status(201).json({
-                    message: "Parcel saved successfully",
+                    message: "Parcel and tracking created successfully",
                     parcelId: result.insertedId,
                 });
             } catch (err) {
@@ -198,6 +216,7 @@ async function run() {
                 res.status(500).json({ error: "Failed to save parcel" });
             }
         });
+
 
 
 
@@ -260,7 +279,6 @@ async function run() {
 
 
 
-        /// payment history save in database
         app.post('/payments', verifyFBToken, async (req, res) => {
             try {
                 const { user, parcelId, amount, paymentIntentId, paymentStatus } = req.body;
@@ -269,7 +287,7 @@ async function run() {
                     return res.status(400).json({ message: "Missing required fields" });
                 }
 
-                // ✅ Save payment record
+                // ✅ 1. Save payment record
                 const paymentDoc = {
                     user,
                     parcelId: new ObjectId(parcelId),
@@ -278,17 +296,36 @@ async function run() {
                     paymentStatus,
                     createdAt: new Date(),
                 };
-
                 const paymentResult = await paymentInfoCollection.insertOne(paymentDoc);
 
-                // ✅ Update parcel payment_status
+                // ✅ 2. Update parcel payment_status
                 const parcelUpdate = await parcelsCollection.updateOne(
                     { _id: new ObjectId(parcelId) },
                     { $set: { payment_status: "paid" } }
                 );
 
+                // ✅ 3. Get parcel info to access tracking number
+                const parcel = await parcelsCollection.findOne({ _id: new ObjectId(parcelId) });
+                if (parcel?.tracking) {
+                    // ✅ 4. Update trackingCollection
+                    await trackingCollection.updateOne(
+                        { trackingNumber: parcel.tracking },
+                        {
+                            $push: {
+                                steps: {
+                                    step: "Payment Completed",
+                                    timestamp: new Date(),
+                                    location: parcel.sender_district || "Online",
+                                    description: `Payment of $${amount} received successfully.`,
+                                },
+                            },
+                            $set: { status: "Paid" },
+                        }
+                    );
+                }
+
                 res.json({
-                    message: "Payment info stored & parcel updated successfully",
+                    message: "Payment info stored, parcel & tracking updated successfully",
                     paymentId: paymentResult.insertedId,
                     parcelUpdated: parcelUpdate.modifiedCount > 0,
                 });
@@ -450,47 +487,43 @@ async function run() {
                 const { id } = req.params;
                 const { newStatus, Amount } = req.body;
 
-                console.log("📦 Update Parcel - ID:", id);
-                console.log("📦 Update Parcel - New Status:", newStatus);
-                console.log("📦 Update Parcel - Amount:", Amount);
-
-                // First, find the current parcel to get rider_email
                 const currentParcel = await parcelsCollection.findOne({ _id: new ObjectId(id) });
-                console.log("📦 Current Parcel Rider Email:", currentParcel?.rider_email);
+                if (!currentParcel) return res.status(404).json({ message: "Parcel not found" });
 
-                if (!currentParcel) {
-                    return res.status(404).json({ message: "Parcel not found" });
-                }
-
-                // Update parcel status
                 const result = await parcelsCollection.findOneAndUpdate(
                     { _id: new ObjectId(id) },
-                    {
-                        $set: {
-                            delivery_status: newStatus,
-                            delivered_at: new Date().toISOString()
-                        }
-                    },
+                    { $set: { delivery_status: newStatus, delivered_at: new Date().toISOString() } },
                     { returnDocument: "after" }
                 );
 
-                console.log("✅ Parcel updated successfully");
+                // Push step into trackingCollection
+                if (currentParcel.tracking) {
+                    await trackingCollection.updateOne(
+                        { trackingNumber: currentParcel.tracking },
+                        {
+                            $push: {
+                                steps: {
+                                    step: newStatus === "In-Transit" ? "Parcel Accepted by Rider" : "Parcel Delivered",
+                                    timestamp: new Date(),
+                                    location: newStatus === "In-Transit" ? currentParcel.sender_district : currentParcel.receiver_district,
+                                    description: newStatus === "In-Transit" ? "Rider accepted the parcel." : "Parcel delivered successfully."
+                                },
+                            },
+                            $set: { status: newStatus === "Delivered" ? "Delivered" : "In-Transit" },
+                        }
+                    );
+                }
 
-                // If status is "Delivered", create payment record
+                // Create rider payment if delivered
                 if (newStatus === "Delivered") {
                     const riderEarnings = Amount * 0.30;
-                    console.log("💰 Creating payment record - Earnings:", riderEarnings);
-
-                    // Use rider_email from the current parcel (before update)
                     await riderPaymentCollection.insertOne({
-                        rider_email: currentParcel.rider_email, // Use from original parcel
+                        rider_email: currentParcel.rider_email,
                         amount: riderEarnings,
                         parcel_id: id,
                         earned_at: new Date().toISOString(),
-                        status: "pending"
+                        status: "pending",
                     });
-
-                    console.log("✅ Payment record created for:", currentParcel.rider_email);
                 }
 
                 res.status(200).json(result.value);
@@ -499,6 +532,52 @@ async function run() {
                 res.status(500).json({ message: "Failed to update parcel status" });
             }
         });
+
+
+
+        // Update rider status
+        app.put("/riders/update-status", verifyFBToken, verifyRider, async (req, res) => {
+            try {
+                const { rider_email, newStatus } = req.body;
+
+                const result = await ridersCollection.findOneAndUpdate(
+                    { email: rider_email },
+                    { $set: { current_status: newStatus } },
+                    { returnDocument: "after" }
+                );
+
+                if (!result.value) {
+                    return res.status(404).json({ message: "Rider not found" });
+                }
+
+                res.status(200).json(result.value);
+            } catch (error) {
+                res.status(500).json({ message: "Failed to update rider status" });
+            }
+        });
+
+
+        // Get parcel tracking info by parcel ID
+        app.get("/parcels/tracking/:parcelId", verifyFBToken, async (req, res) => {
+            try {
+                const { parcelId } = req.params;
+
+                // Find parcel by ID
+                const parcel = await parcelsCollection.findOne({ _id: new ObjectId(parcelId) });
+                if (!parcel) return res.status(404).json({ message: "Parcel not found" });
+
+                // Get tracking info
+                const tracking = await trackingCollection.findOne({ trackingNumber: parcel.tracking });
+
+                res.status(200).json(tracking || { trackingNumber: parcel.tracking, steps: [] });
+            } catch (error) {
+                console.error("❌ Error fetching parcel tracking:", error);
+                res.status(500).json({ message: "Failed to fetch tracking info" });
+            }
+        });
+
+
+
 
         // Get pending payments for rider
         app.get("/riders/pending-payments", verifyFBToken, verifyRider, async (req, res) => {
@@ -688,26 +767,6 @@ async function run() {
             }
         });
 
-        // Update rider status
-        app.put("/riders/update-status", verifyFBToken, verifyRider, async (req, res) => {
-            try {
-                const { rider_email, newStatus } = req.body;
-
-                const result = await ridersCollection.findOneAndUpdate(
-                    { email: rider_email },
-                    { $set: { current_status: newStatus } },
-                    { returnDocument: "after" }
-                );
-
-                if (!result.value) {
-                    return res.status(404).json({ message: "Rider not found" });
-                }
-
-                res.status(200).json(result.value);
-            } catch (error) {
-                res.status(500).json({ message: "Failed to update rider status" });
-            }
-        });
 
 
 
@@ -734,19 +793,22 @@ async function run() {
                 res.status(500).json({ message: 'Failed to get riders' });
             }
         });
+
+
+
+
         // PUT /parcels/assign/:parcelId
         app.put('/parcels/assign/:parcelId', verifyFBToken, verifyAdmin, async (req, res) => {
             try {
                 const { parcelId } = req.params;
-                const { deliveryman_id } = req.body;
-                const { rider_email } = req.body;
+                const { deliveryman_id, rider_email } = req.body;
 
                 if (!deliveryman_id || !parcelId) {
                     return res.status(400).json({ message: "Deliveryman ID and Parcel ID required" });
                 }
 
-                // Update parcel: add deliveryman_id and change delivery_status
-                const result = await parcelsCollection.updateOne(
+                // 1️⃣ Update parcel: add deliveryman_id & change delivery_status
+                const parcelUpdate = await parcelsCollection.updateOne(
                     { _id: new ObjectId(parcelId) },
                     {
                         $set: {
@@ -758,22 +820,43 @@ async function run() {
                     }
                 );
 
-                if (result.matchedCount === 0) {
+                if (parcelUpdate.matchedCount === 0) {
                     return res.status(404).json({ message: "Parcel not found" });
                 }
 
-                // Optional: Update rider status to "in delivery"
+                // 2️⃣ Update rider status
                 await ridersCollection.updateOne(
                     { _id: new ObjectId(deliveryman_id) },
                     { $set: { current_status: 'in-delivery' } }
                 );
 
-                res.json({ message: "Rider assigned successfully" });
+                // 3️⃣ Push step into trackingCollection
+                const parcel = await parcelsCollection.findOne({ _id: new ObjectId(parcelId) });
+                if (parcel?.tracking) {
+                    await trackingCollection.updateOne(
+                        { trackingNumber: parcel.tracking },
+                        {
+                            $push: {
+                                steps: {
+                                    step: "Rider Assigned",
+                                    timestamp: new Date(),
+                                    location: parcel.sender_district || "Warehouse",
+                                    description: `Rider (${rider_email}) has been assigned to the parcel.`
+                                }
+                            },
+                            $set: { status: "Rider Assigned" }
+                        }
+                    );
+                }
+
+                res.json({ message: "Rider assigned and tracking updated successfully" });
             } catch (error) {
                 console.error("Failed to assign rider:", error);
-                res.status(500).json({ message: "Failed to assign rider" });
+                res.status(500).json({ message: "Failed to assign rider", error: error.message });
             }
         });
+
+
         ///////Admin ///////////////////
 
 
