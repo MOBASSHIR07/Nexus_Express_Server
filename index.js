@@ -127,6 +127,130 @@ async function run() {
         };
 
 
+        //////////////////////////////////////////DashBoard + Aggregation////////////////////////////////
+        // ✅ Admin Dashboard Analytics API
+        app.get('/admin/stats', verifyFBToken, verifyAdmin, async (req, res) => {
+            try {
+                // Parcel summary by status
+                const parcelSummary = await parcelsCollection.aggregate([
+                    {
+                        $group: {
+                            _id: "$delivery_status",
+                            count: { $sum: 1 }
+                        }
+                    }
+                ]).toArray().catch(() => []);
+
+                // Total earnings and transactions
+                const paymentSummary = await paymentInfoCollection.aggregate([
+                    {
+                        $group: {
+                            _id: null,
+                            totalEarnings: { $sum: "$amount" },
+                            totalTransactions: { $sum: 1 }
+                        }
+                    }
+                ]).toArray();
+
+                // Top 5 sender regions
+                const topRegions = await parcelsCollection.aggregate([
+                    {
+                        $group: {
+                            _id: "$sender_region",
+                            count: { $sum: 1 }
+                        }
+                    },
+                    { $sort: { count: -1 } },
+                    { $limit: 5 }
+                ]).toArray().catch(() => []);
+
+                // Rider performance - delivered parcel count
+                const riderPerformance = await parcelsCollection.aggregate([
+                    { $match: { delivery_status: "Delivered" } },
+                    {
+                        $group: {
+                            _id: "$rider_email",
+                            delivered: { $sum: 1 }
+                        }
+                    },
+                    { $sort: { delivered: -1 } },
+                    { $limit: 10 }
+                ]).toArray().catch(() => []);
+
+                // Pending / Assigned / Accepted parcels
+                const pendingAssignedAccepted = await parcelsCollection.aggregate([
+                    { $match: { delivery_status: { $in: ["Pending", "Assigned", "Accepted"] } } },
+                    { $group: { _id: "$delivery_status", count: { $sum: 1 } } }
+                ]).toArray().catch(() => []);
+
+                res.send({
+                    parcelSummary,
+                    paymentSummary: paymentSummary[0] || { totalEarnings: 0, totalTransactions: 0 },
+                    topRegions,
+                    riderPerformance,
+                    pendingAssignedAccepted
+                });
+            } catch (error) {
+                console.error("Admin stats error:", error);
+                res.status(500).send({
+                    parcelSummary: [],
+                    paymentSummary: { totalEarnings: 0, totalTransactions: 0 },
+                    topRegions: [],
+                    riderPerformance: [],
+                    pendingAssignedAccepted: [],
+                    message: "Error fetching admin stats"
+                });
+            }
+        });
+
+
+        ////////////////////////////Rider///////////////////////////////////
+
+        // ✅ Rider Dashboard Analytics API
+        app.get('/rider/stats/:email', verifyFBToken, verifyRider, async (req, res) => {
+            const { email } = req.params;
+
+            try {
+                if (req.decoded.email !== email) {
+                    return res.status(403).send({ message: "Forbidden: You can only access your own stats" });
+                }
+
+                // Parcel stats by status
+                const parcelStats = await parcelsCollection.aggregate([
+                    { $match: { rider_email: email } },
+                    { $group: { _id: "$delivery_status", count: { $sum: 1 } } }
+                ]).toArray().catch(() => []);
+
+                // Total earnings
+                const earnings = await riderPaymentCollection.aggregate([
+                    { $match: { rider_email: email } },
+                    { $group: { _id: null, totalEarned: { $sum: "$amount" } } }
+                ]).toArray();
+
+                // Daily earnings
+                const dailyEarnings = await riderPaymentCollection.aggregate([
+                    { $match: { rider_email: email } },
+                    { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$earned_at" } }, amount: { $sum: "$amount" } } },
+                    { $sort: { _id: 1 } }
+                ]).toArray().catch(() => []);
+
+                res.send({
+                    parcelStats,
+                    totalEarned: earnings[0]?.totalEarned || 0,
+                    dailyEarnings
+                });
+            } catch (error) {
+                console.error("Rider stats error:", error);
+                res.status(500).send({
+                    parcelStats: [],
+                    totalEarned: 0,
+                    dailyEarnings: [],
+                    message: "Error fetching rider stats"
+                });
+            }
+        });
+
+
 
 
 
